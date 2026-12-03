@@ -10,16 +10,13 @@
   <p style="color:var(--ink-soft); margin:10px 0 0;">{{ phase_notice }}</p>
 </div>
 {% else %}
-<div class="card">
+<div class="card" id="regCard">
   <label for="voter_id">Voter ID</label>
   <input type="text" id="voter_id" placeholder="e.g. UP/23/142/0001234">
-  <div id="voterIdHint" style="font-size:0.78rem; color:var(--ink-soft); margin-top:4px;">Format: UP/23/142/0001234</div>
+  <div id="voterIdHint" class="field-note">Format: UP/23/142/0001234</div>
 
   <label for="name">Full name</label>
   <input type="text" id="name" placeholder="Chirag Verma">
-
-  <label for="email">Email (optional)</label>
-  <input type="email" id="email" placeholder="voter@example.com">
 
   <label for="constituency">Constituency</label>
   <select id="constituency" style="width:100%; padding:10px 12px; border:1px solid var(--line); border-radius:var(--radius); font-family:Inter,sans-serif; font-size:0.95rem; background:var(--paper); color:var(--ink);">
@@ -30,16 +27,39 @@
     <option value="Allahabad West">Allahabad West</option>
   </select>
 
+  <label>Do you have a twin?</label>
+  <div class="choice-row">
+    <label><input type="radio" name="has_twin" value="yes"> Yes, I have a twin</label>
+    <label><input type="radio" name="has_twin" value="no"> No</label>
+  </div>
+  <div class="field-note">Identical twins can look alike to the camera. If you say yes, your login check is made stricter and your registration is flagged for an officer to review. Your twin must use a different email / mobile number.</div>
+
+  <label for="contact">Email or mobile number (one is enough)</label>
+  <div class="otp-row">
+    <input type="text" id="contact" placeholder="voter@example.com  or  9876543210" autocomplete="off">
+    <button type="button" id="sendOtpBtn" class="secondary">Send OTP</button>
+  </div>
+  <div id="otpBox" style="display:none; margin-top:10px;">
+    <div class="otp-row">
+      <input type="text" id="otp" class="otp-input" inputmode="numeric" maxlength="6" placeholder="------" autocomplete="one-time-code">
+      <button type="button" id="verifyOtpBtn" class="secondary">Verify</button>
+    </div>
+  </div>
+  <div id="otpNote" class="field-note">We send a 6-digit code to confirm this is really yours. You will get another code at the polling booth.</div>
+
   <label>Face capture</label>
   <div class="camera-frame">
     <video id="video" autoplay playsinline muted></video>
     <canvas id="canvas" style="display:none"></canvas>
   </div>
-  <div style="display:flex; gap:12px; justify-content:center; margin-bottom:8px;">
+  <div id="lightHint" class="light-hint">Checking lighting...</div>
+  <div style="display:flex; gap:12px; justify-content:center; margin-bottom:8px; flex-wrap:wrap;">
     <button type="button" id="switchCameraBtn" class="secondary" style="display:none; font-size:0.8rem; padding:8px 14px;">Switch camera</button>
+    <button type="button" id="fillLightBtn" class="secondary" style="font-size:0.8rem; padding:8px 14px;">Screen light: OFF</button>
   </div>
+  <img id="preview" class="capture-preview" alt="Captured photo preview">
 
-  <div style="display:flex; gap:12px; justify-content:center;">
+  <div style="display:flex; gap:12px; justify-content:center; flex-wrap:wrap;">
     <button type="button" id="captureBtn" class="secondary">Capture photo</button>
     <button type="button" id="submitBtn" class="stamp" disabled>Complete registration</button>
   </div>
@@ -49,10 +69,18 @@
 <script src="/static/js/capture.js"></script>
 <script>
   const VOTER_ID_PATTERN = /^UP\/\d{2}\/\d{3}\/\d{7}$/;
-  let capturedImage = null;
+  let capturedFrames = null;
+  let verifiedContact = null;     // exactly what was typed when the OTP was verified
   const statusEl = document.getElementById('status');
+  const otpNote = document.getElementById('otpNote');
+  const contactInput = document.getElementById('contact');
+  const submitBtn = document.getElementById('submitBtn');
 
-  initCamera('video', 'switchCameraBtn').catch(err => setStatus('Camera access denied: ' + err.message, true));
+  initCamera('video', 'switchCameraBtn')
+    .then(() => startLightMonitor('video', 'lightHint'))
+    .catch(err => setStatus('Camera access denied: ' + err.message, true));
+
+  document.getElementById('fillLightBtn').addEventListener('click', () => toggleFillLight('fillLightBtn'));
 
   const voterIdInput = document.getElementById('voter_id');
   const voterIdHint = document.getElementById('voterIdHint');
@@ -60,53 +88,145 @@
     const v = voterIdInput.value.trim();
     if (!v) {
       voterIdHint.textContent = 'Format: UP/23/142/0001234';
-      voterIdHint.style.color = 'var(--ink-soft)';
+      voterIdHint.className = 'field-note';
     } else if (VOTER_ID_PATTERN.test(v)) {
       voterIdHint.textContent = 'Voter ID format looks good.';
-      voterIdHint.style.color = 'var(--seal)';
+      voterIdHint.className = 'field-note ok';
     } else {
       voterIdHint.textContent = 'Must match format: UP/23/142/0001234';
-      voterIdHint.style.color = 'var(--stamp)';
+      voterIdHint.className = 'field-note err';
     }
   });
 
-  document.getElementById('captureBtn').addEventListener('click', () => {
-    capturedImage = captureFrame('video', 'canvas');
-    document.getElementById('submitBtn').disabled = false;
-    setStatus('Photo captured. Review, then complete registration.', false);
+  // ---- OTP for email / mobile ----
+  function setOtpNote(msg, cls) { otpNote.textContent = msg; otpNote.className = 'field-note ' + (cls || ''); }
+
+  contactInput.addEventListener('input', () => {
+    if (verifiedContact && contactInput.value.trim() !== verifiedContact) {
+      verifiedContact = null;                       // changed after verifying -> must verify again
+      document.getElementById('otpBox').style.display = 'none';
+      setOtpNote('Contact changed. Please verify it again.', 'err');
+      refreshSubmit();
+    }
   });
 
-  document.getElementById('submitBtn').addEventListener('click', async () => {
-    const voter_id = document.getElementById('voter_id').value.trim();
+  document.getElementById('sendOtpBtn').addEventListener('click', async () => {
+    const contact = contactInput.value.trim();
+    if (!contact) { setOtpNote('Enter an email or mobile number first.', 'err'); return; }
+    const btn = document.getElementById('sendOtpBtn');
+    btn.disabled = true;
+    setOtpNote('Sending code...', '');
+    const result = await postJSON('/api/register/send-otp', { contact });
+    if (result.ok) {
+      document.getElementById('otpBox').style.display = 'block';
+      let msg = 'Code sent to ' + result.data.masked + '. It expires in 5 minutes.';
+      if (result.data.dev_otp) msg += '  [DEV MODE code: ' + result.data.dev_otp + ']';
+      setOtpNote(msg, 'ok');
+      let left = 30;
+      const timer = setInterval(() => {
+        left -= 1;
+        btn.textContent = left > 0 ? 'Resend in ' + left + 's' : 'Resend OTP';
+        if (left <= 0) { clearInterval(timer); btn.disabled = false; }
+      }, 1000);
+      btn.textContent = 'Resend in 30s';
+    } else {
+      setOtpNote(result.error || 'Could not send the code.', 'err');
+      btn.disabled = false;
+    }
+  });
+
+  document.getElementById('verifyOtpBtn').addEventListener('click', async () => {
+    const contact = contactInput.value.trim();
+    const code = document.getElementById('otp').value.trim();
+    const result = await postJSON('/api/register/verify-otp', { contact, code });
+    if (result.ok) {
+      verifiedContact = contact;
+      document.getElementById('otpBox').style.display = 'none';
+      setOtpNote('Verified \u2713', 'ok');
+      refreshSubmit();
+    } else {
+      setOtpNote(result.error || 'Verification failed.', 'err');
+    }
+  });
+
+  // ---- Photo (burst of 5 frames; the server keeps the sharpest) ----
+  document.getElementById('captureBtn').addEventListener('click', async () => {
+    const light = getLightState();
+    if (light.level === 'bad') {
+      setStatus('Too dark to capture. Turn on "Screen light" or move to a brighter place.', true);
+      return;
+    }
+    const btn = document.getElementById('captureBtn');
+    btn.disabled = true;
+    setStatus('Hold still...', false);
+    capturedFrames = await captureBurst('video', 'canvas', 5, 200);
+    const preview = document.getElementById('preview');
+    preview.src = capturedFrames[capturedFrames.length - 1];
+    preview.style.display = 'block';
+    setStatus('Photo captured. Review, then complete registration.', false);
+    btn.disabled = false;
+    btn.textContent = 'Retake photo';
+    refreshSubmit();
+  });
+
+  function hasTwinAnswer() { return document.querySelector('input[name="has_twin"]:checked'); }
+  document.querySelectorAll('input[name="has_twin"]').forEach(r => r.addEventListener('change', refreshSubmit));
+  function refreshSubmit() {
+    submitBtn.disabled = !(capturedFrames && verifiedContact && hasTwinAnswer());
+  }
+
+  submitBtn.addEventListener('click', async () => {
+    const voter_id = voterIdInput.value.trim();
     const name = document.getElementById('name').value.trim();
-    const email = document.getElementById('email').value.trim();
     const constituency = document.getElementById('constituency').value;
-    if (!voter_id || !name || !constituency || !capturedImage) {
+    const twin = hasTwinAnswer();
+    if (!voter_id || !name || !constituency || !capturedFrames) {
       setStatus('Voter ID, name, constituency, and a captured photo are required.', true);
       return;
     }
+    if (!twin) { setStatus('Please answer: do you have a twin?', true); return; }
+    if (!verifiedContact) { setStatus('Verify your email / mobile with the OTP first.', true); return; }
     if (!VOTER_ID_PATTERN.test(voter_id)) {
       setStatus('Voter ID must match the format UP/23/142/0001234.', true);
       return;
     }
-    setStatus('Submitting...', false);
-    const submitBtn = document.getElementById('submitBtn');
+    setStatus('Checking your photo and registering...', false);
     submitBtn.disabled = true;
-    const result = await postJSON('/api/register', {voter_id, name, email, constituency, image: capturedImage});
+    const result = await postJSON('/api/register', {
+      voter_id, name, constituency,
+      contact: verifiedContact,
+      has_twin: twin.value === 'yes',
+      images: capturedFrames,
+    });
     if (result.ok) {
-      document.querySelector('.card').innerHTML = `
-        <div class="ballot-stub">
-          <span class="stub-label">REGISTERED</span>
-          <div class="stub-body">
-            <h2>You're registered, ${name.split(' ')[0]}.</h2>
-            <p>Voter ID: <code>${voter_id}</code></p>
-            <p>Constituency: <strong>${constituency}</strong></p>
-            <p style="color:var(--ink-soft)">Keep your Voter ID. You'll need it, plus your face, on polling day.</p>
-            <a class="button" href="/vote">Go to voting &rarr;</a>
-          </div>
-        </div>`;
+      if (document.body.classList.contains('fill-light')) toggleFillLight('fillLightBtn');
+      const card = document.getElementById('regCard');
+      card.innerHTML = '';
+      const stub = document.createElement('div');
+      stub.className = 'ballot-stub';
+      const label = document.createElement('span');
+      label.className = 'stub-label';
+      label.textContent = 'REGISTERED';
+      const body = document.createElement('div');
+      body.className = 'stub-body';
+      const h = document.createElement('h2');
+      h.textContent = "You're registered, " + name.split(' ')[0] + '.';
+      const p1 = document.createElement('p');
+      p1.textContent = 'Voter ID: ' + voter_id;
+      const p2 = document.createElement('p');
+      p2.textContent = 'Constituency: ' + constituency;
+      const p3 = document.createElement('p');
+      p3.style.color = 'var(--ink-soft)';
+      p3.textContent = "Keep your Voter ID. On polling day you'll need it, your face, and a one-time code sent to " + verifiedContact + '.';
+      const a = document.createElement('a');
+      a.className = 'button';
+      a.href = '/vote';
+      a.textContent = 'Go to voting \u2192';
+      body.append(h, p1, p2, p3, a);
+      stub.append(label, body);
+      card.append(stub);
     } else {
-      setStatus(result.error || (result.data && result.data.detail && result.data.detail[0] && result.data.detail[0].msg) || 'Registration failed.', true);
+      setStatus(result.error || 'Registration failed.', true);
       submitBtn.disabled = false;
     }
   });

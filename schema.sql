@@ -7,6 +7,9 @@ CREATE TABLE IF NOT EXISTS voters (
     voter_id        VARCHAR(64) PRIMARY KEY,
     name            VARCHAR(255) NOT NULL,
     email           VARCHAR(255),
+    mobile          VARCHAR(20) NULL,
+    has_twin        TINYINT(1) NOT NULL DEFAULT 0,
+    contact_verified TINYINT(1) NOT NULL DEFAULT 0,
     constituency    VARCHAR(255) NOT NULL DEFAULT '',
     face_encoding   BLOB NOT NULL,
     photo_base64    MEDIUMTEXT NULL,
@@ -56,6 +59,20 @@ CREATE TABLE IF NOT EXISTS flagged_duplicates (
     distance           FLOAT NOT NULL,
     photo_base64       MEDIUMTEXT NULL,
     flagged_at         DATETIME NOT NULL
+) ENGINE=InnoDB;
+
+-- One-time passwords (only a keyed hash of the code is stored)
+CREATE TABLE IF NOT EXISTS otp_codes (
+    id         INT AUTO_INCREMENT PRIMARY KEY,
+    subject    VARCHAR(255) NOT NULL,
+    purpose    VARCHAR(16)  NOT NULL,
+    contact    VARCHAR(255) NOT NULL,
+    code_hash  CHAR(64)     NOT NULL,
+    attempts   INT          NOT NULL DEFAULT 0,
+    used       TINYINT(1)   NOT NULL DEFAULT 0,
+    created_at DATETIME     NOT NULL,
+    expires_at DATETIME     NOT NULL,
+    INDEX idx_subject_purpose (subject, purpose)
 ) ENGINE=InnoDB;
 
 -- Single-row table holding the current election phase:

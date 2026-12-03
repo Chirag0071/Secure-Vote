@@ -294,3 +294,49 @@ th { color: var(--ink-soft); font-weight: 600; font-size: 0.78rem; text-transfor
   .site-nav a { margin-left: 14px; }
   .page { padding: 28px 16px; }
 }
+
+/* ---------- Low-light helpers, twins question, OTP ---------- */
+.light-hint {
+  font-size: 0.8rem;
+  text-align: center;
+  margin: -6px 0 10px;
+  padding: 6px 10px;
+  border-radius: var(--radius);
+  border: 1px solid var(--line);
+  background: var(--paper);
+  color: var(--ink-soft);
+}
+.light-hint.ok   { color: var(--seal);  border-color: var(--seal); }
+.light-hint.warn { color: var(--brass); border-color: var(--brass); }
+.light-hint.bad  { color: var(--stamp); border-color: var(--stamp); }
+
+/* "Screen light": whole page goes white so the display lights the face. */
+body.fill-light { background: #fff; }
+body.fill-light::before {
+  content: "";
+  position: fixed;
+  inset: 0;
+  background: #fff;
+  z-index: 40;
+}
+body.fill-light .card { position: relative; z-index: 41; }
+
+.choice-row { display: flex; gap: 18px; margin: 6px 0 4px; flex-wrap: wrap; }
+.choice-row label {
+  display: inline-flex; align-items: center; gap: 8px; margin: 0;
+  text-transform: none; letter-spacing: 0; font-size: 0.95rem; font-weight: 500; cursor: pointer;
+}
+.choice-row input[type=radio] { width: auto; margin: 0; }
+
+.otp-row { display: flex; gap: 10px; align-items: stretch; flex-wrap: wrap; }
+.otp-row input { flex: 1 1 140px; min-width: 0; }
+input.otp-input {
+  letter-spacing: 0.4em; text-align: center; font-family: 'IBM Plex Mono', monospace; font-size: 1.1rem;
+}
+.field-note { font-size: 0.78rem; color: var(--ink-soft); margin-top: 4px; }
+.field-note.ok { color: var(--seal); }
+.field-note.err { color: var(--stamp); }
+.capture-preview {
+  display: none; width: 96px; height: 72px; object-fit: cover; margin: 0 auto 8px;
+  border: 2px solid var(--seal); border-radius: var(--radius);
+}

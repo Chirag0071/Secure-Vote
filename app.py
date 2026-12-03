@@ -14,7 +14,8 @@ from starlette.middleware.sessions import SessionMiddleware
 import database as db
 import face_engine
 import auth
-from schemas import RegisterIn, AuthenticateIn, CastVoteIn
+import otp_service
+from schemas import (RegisterIn, AuthenticateIn, CastVoteIn, ContactIn, ContactVerifyIn, OtpCodeIn)
 
 PHASE_LABELS = {
     "registration": "Registration open",
@@ -22,10 +23,13 @@ PHASE_LABELS = {
     "results": "Results declared",
 }
 
-AUTH_WINDOW_SECONDS = 120 
+AUTH_WINDOW_SECONDS = 120          # ballot session after OTP succeeds
+FACE_STEP_WINDOW_SECONDS = 300     # time allowed to type the OTP after the face check
+REG_VERIFY_WINDOW_SECONDS = 1800   # how long a registration OTP verification stays valid
 
 def bootstrap():
     db.init_db()
+    otp_service.init_table()
     admin_username = os.environ.get("SECUREVOTE_ADMIN_USERNAME", "admin")
     if not db.get_admin(admin_username):
         default_pw = os.environ.get("SECUREVOTE_ADMIN_PASSWORD", "ChangeMe123!")
@@ -113,6 +117,44 @@ def register_page(request: Request):
         {"phase": phase, "phase_open": phase == "registration", "phase_notice": _phase_notice(phase)},
     )
 
+@app.post("/api/register/send-otp")
+def api_register_send_otp(payload: ContactIn, request: Request):
+    if db.get_election_phase() != "registration":
+        return JSONResponse({"ok": False, "error": "Registration is closed for this phase of the election."}, status_code=403)
+
+    kind, contact, error = otp_service.normalize_contact(payload.contact)
+    if error:
+        return JSONResponse({"ok": False, "error": error}, status_code=400)
+    if db.get_voter_by_contact(**{kind: contact}):
+        return JSONResponse(
+            {"ok": False, "error": f"This {kind} is already registered to another voter. Use a different one."},
+            status_code=409,
+        )
+
+    ok, error, dev_code = otp_service.issue_otp(subject=contact, purpose="register", kind=kind, contact=contact)
+    if not ok:
+        return JSONResponse({"ok": False, "error": error}, status_code=429)
+    body = {"ok": True, "kind": kind, "masked": otp_service.mask_contact(kind, contact)}
+    if dev_code:
+        body["dev_otp"] = dev_code
+    return body
+
+@app.post("/api/register/verify-otp")
+def api_register_verify_otp(payload: ContactVerifyIn, request: Request):
+    if db.get_election_phase() != "registration":
+        return JSONResponse({"ok": False, "error": "Registration is closed for this phase of the election."}, status_code=403)
+
+    kind, contact, error = otp_service.normalize_contact(payload.contact)
+    if error:
+        return JSONResponse({"ok": False, "error": error}, status_code=400)
+
+    ok, error = otp_service.verify_otp(contact, "register", payload.code)
+    if not ok:
+        return JSONResponse({"ok": False, "error": error}, status_code=400)
+
+    request.session["reg_verified"] = {"contact": contact, "exp": time.time() + REG_VERIFY_WINDOW_SECONDS}
+    return {"ok": True}
+
 @app.post("/api/register")
 def api_register(payload: RegisterIn, request: Request):
     if db.get_election_phase() != "registration":
@@ -122,49 +164,105 @@ def api_register(payload: RegisterIn, request: Request):
 
     voter_id = payload.voter_id.strip()
     name = payload.name.strip()
-    email = (payload.email or "").strip()
     constituency = (payload.constituency or "").strip()
 
-    if not voter_id or not name or not payload.image or not constituency:
+    if not voter_id or not name or not constituency:
         return JSONResponse(
             {"ok": False, "error": "Voter ID, name, constituency, and a captured photo are required."}, status_code=400
         )
 
-    if db.get_voter(voter_id):
-        return JSONResponse({"ok": False, "error": "This Voter ID is already registered."}, status_code=409)
-
-    image_rgb = face_engine.decode_base64_image(payload.image)
-    encoding, error = face_engine.extract_encoding(image_rgb)
+    kind, contact, error = otp_service.normalize_contact(payload.contact)
     if error:
         return JSONResponse({"ok": False, "error": error}, status_code=400)
 
-    duplicate_voter_id, duplicate_distance = face_engine.find_duplicate(encoding, db.list_all_encodings())
-    if duplicate_voter_id:
+    # The email/mobile must have been proven by OTP in THIS browser session.
+    verified = request.session.get("reg_verified") or {}
+    if verified.get("contact") != contact or time.time() > verified.get("exp", 0):
+        return JSONResponse(
+            {"ok": False, "error": "Verify your email/mobile with the OTP before registering."}, status_code=403
+        )
+
+    if db.get_voter(voter_id):
+        return JSONResponse({"ok": False, "error": "This Voter ID is already registered."}, status_code=409)
+    if db.get_voter_by_contact(**{kind: contact}):
+        return JSONResponse(
+            {"ok": False, "error": f"This {kind} is already registered to another voter."}, status_code=409
+        )
+
+    try:
+        frames = [face_engine.decode_base64_image(img) for img in payload.images]
+    except ValueError as exc:
+        return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+
+    # Pick the sharpest single-face frame from the burst, then enforce quality
+    # (light, blur, distance) on it before it becomes the stored enrolment.
+    best_idx, error = face_engine.pick_best_frame(frames)
+    if error:
+        return JSONResponse({"ok": False, "error": error}, status_code=400)
+    best_image_b64 = payload.images[best_idx]
+
+    encoding, error = face_engine.extract_encoding(frames[best_idx], strict=True)
+    if error:
+        return JSONResponse({"ok": False, "error": error}, status_code=400)
+
+    store_photos = os.environ.get("SECUREVOTE_STORE_PHOTOS", "false").lower() == "true"
+    status, matched_voter_id, distance = face_engine.classify_duplicate(
+        encoding, db.list_all_encodings(), payload.has_twin
+    )
+
+    if status == "duplicate":
         db.log_event(
             voter_id,
             "register_duplicate_face",
-            detail=f"matches existing registration {duplicate_voter_id} (distance={duplicate_distance:.3f})",
+            detail=f"matches existing registration {matched_voter_id} (distance={distance:.3f})",
             ip_address=_client_ip(request),
         )
-        if os.environ.get("SECUREVOTE_STORE_PHOTOS", "false").lower() == "true":
+        if store_photos:
             db.create_flagged_duplicate(
                 attempted_voter_id=voter_id,
                 attempted_name=name,
-                matched_voter_id=duplicate_voter_id,
-                distance=duplicate_distance,
-                photo_base64=payload.image,
+                matched_voter_id=matched_voter_id,
+                distance=distance,
+                photo_base64=best_image_b64,
             )
         return JSONResponse(
-            {"ok": False, "error": "This face is already registered under a different Voter ID."},
+            {
+                "ok": False,
+                "error": "This face is already registered under a different Voter ID. "
+                         "If you have a twin, tick 'Yes, I have a twin' and try again.",
+            },
             status_code=409,
         )
 
-    encrypted = face_engine.encrypt_encoding(encoding)
-    store_photos = os.environ.get("SECUREVOTE_STORE_PHOTOS", "false").lower() == "true"
-    photo_to_store = payload.image if store_photos else None
+    if status == "possible_twin":
+        # Declared twin + a close-but-not-identical face: let them register, but
+        # make both records stricter at the booth and leave a trail for the admin.
+        db.set_has_twin(matched_voter_id)
+        db.log_event(
+            voter_id,
+            "register_possible_twin",
+            detail=f"declared twin; close to {matched_voter_id} (distance={distance:.3f}) -- review",
+            ip_address=_client_ip(request),
+        )
 
-    db.create_voter(voter_id, name, email, constituency, encrypted, photo_base64=photo_to_store)
+    encrypted = face_engine.encrypt_encoding(encoding)
+    photo_to_store = best_image_b64 if store_photos else None
+
+    try:
+        db.create_voter(
+            voter_id, name,
+            email=contact if kind == "email" else None,
+            mobile=contact if kind == "mobile" else None,
+            constituency=constituency,
+            encrypted_encoding=encrypted,
+            photo_base64=photo_to_store,
+            has_twin=payload.has_twin or status == "possible_twin",
+        )
+    except db.pymysql.err.IntegrityError:
+        return JSONResponse({"ok": False, "error": "This Voter ID is already registered."}, status_code=409)
+
     db.log_event(voter_id, "register", ip_address=_client_ip(request))
+    request.session.pop("reg_verified", None)
     return {"ok": True}
 
 @app.get("/vote", response_class=HTMLResponse)
@@ -176,8 +274,25 @@ def vote_page(request: Request):
         {"phase": phase, "phase_open": phase == "voting", "phase_notice": _phase_notice(phase)},
     )
 
+def _voter_contact(voter):
+    """(kind, value) of the contact the voter verified at registration, or (None, None)."""
+    if voter.get("mobile"):
+        return "mobile", voter["mobile"]
+    if voter.get("email"):
+        return "email", voter["email"]
+    return None, None
+
+def _already_voted_response(voter):
+    voted_at = voter.get("voted_at")
+    when = voted_at.strftime("%d %b %Y at %H:%M UTC") if voted_at else "an earlier session"
+    return JSONResponse(
+        {"ok": False, "error": f"Your vote was cast on {when}. Each voter may vote only once."},
+        status_code=403,
+    )
+
 @app.post("/api/authenticate")
 def api_authenticate(payload: AuthenticateIn, request: Request):
+    """Step 1 of 2 at the booth: face + liveness. On success an OTP is sent; the ballot opens only after step 2."""
     if db.get_election_phase() != "voting":
         return JSONResponse(
             {"ok": False, "error": "Voting is not open right now."}, status_code=403
@@ -186,6 +301,9 @@ def api_authenticate(payload: AuthenticateIn, request: Request):
     voter_id = payload.voter_id.strip()
     frames_b64 = payload.frames or []
     ip = _client_ip(request)
+
+    # Any new face attempt discards a half-finished earlier one.
+    request.session.pop("face_verified", None)
 
     voter = db.get_voter(voter_id)
     if not voter:
@@ -200,12 +318,7 @@ def api_authenticate(payload: AuthenticateIn, request: Request):
         )
 
     if voter["has_voted"]:
-        voted_at = voter.get("voted_at")
-        when = voted_at.strftime("%d %b %Y at %H:%M UTC") if voted_at else "an earlier session"
-        return JSONResponse(
-            {"ok": False, "error": f"Your vote was cast on {when}. Each voter may vote only once."},
-            status_code=403,
-        )
+        return _already_voted_response(voter)
 
     if len(frames_b64) < face_engine.MIN_FRAMES_FOR_BLINK:
         return JSONResponse(
@@ -213,7 +326,17 @@ def api_authenticate(payload: AuthenticateIn, request: Request):
             status_code=400,
         )
 
-    frames_rgb = [face_engine.decode_base64_image(f) for f in frames_b64]
+    contact_kind, contact_value = _voter_contact(voter)
+    if not contact_kind:
+        return JSONResponse(
+            {"ok": False, "error": "No email or mobile number on file for this Voter ID. See an election officer."},
+            status_code=409,
+        )
+
+    try:
+        frames_rgb = [face_engine.decode_base64_image(f) for f in frames_b64]
+    except ValueError as exc:
+        return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
 
     is_live, liveness_reason, liveness_debug = face_engine.check_liveness(frames_rgb)
     if not is_live:
@@ -221,7 +344,7 @@ def api_authenticate(payload: AuthenticateIn, request: Request):
         db.log_event(voter_id, "liveness_fail", detail=liveness_debug, ip_address=ip)
         return JSONResponse({"ok": False, "error": liveness_reason}, status_code=400)
 
-    # Use the sharpest/middle frame of the burst for the actual identity match
+    # Use the middle frame of the burst for the actual identity match
     match_frame = frames_rgb[len(frames_rgb) // 2]
     encoding, error = face_engine.extract_encoding(match_frame)
     if error:
@@ -229,7 +352,8 @@ def api_authenticate(payload: AuthenticateIn, request: Request):
         db.log_event(voter_id, "auth_fail", detail=error, ip_address=ip)
         return JSONResponse({"ok": False, "error": error}, status_code=400)
 
-    is_match, distance = face_engine.match(encoding, voter["face_encoding"])
+    tolerance = face_engine.TWIN_MATCH_TOLERANCE if voter.get("has_twin") else face_engine.MATCH_TOLERANCE
+    is_match, distance = face_engine.match(encoding, voter["face_encoding"], tolerance=tolerance)
     if not is_match:
         db.record_failed_attempt(voter_id)
         db.log_event(voter_id, "auth_fail", detail=f"distance={distance:.3f}", ip_address=ip)
@@ -237,13 +361,74 @@ def api_authenticate(payload: AuthenticateIn, request: Request):
             {"ok": False, "error": "Face does not match our records for this Voter ID."}, status_code=401
         )
 
-    db.reset_failed_attempts(voter_id)
-    db.log_event(voter_id, "auth_success", detail=f"distance={distance:.3f}", ip_address=ip)
+    db.log_event(voter_id, "auth_success", detail=f"face ok, distance={distance:.3f}; OTP pending", ip_address=ip)
 
+    ok, error, dev_code = otp_service.issue_otp(subject=voter_id, purpose="vote", kind=contact_kind, contact=contact_value)
+    if not ok:
+        db.log_event(voter_id, "otp_send_fail", detail=error, ip_address=ip)
+        return JSONResponse({"ok": False, "error": error}, status_code=429)
+
+    request.session["face_verified"] = {"voter_id": voter_id, "exp": time.time() + FACE_STEP_WINDOW_SECONDS}
+    body = {"ok": True, "otp_required": True, "masked": otp_service.mask_contact(contact_kind, contact_value)}
+    if dev_code:
+        body["dev_otp"] = dev_code
+    return body
+
+def _face_verified_voter(request: Request) -> Optional[str]:
+    data = request.session.get("face_verified") or {}
+    if not data.get("voter_id") or time.time() > data.get("exp", 0):
+        return None
+    return data["voter_id"]
+
+@app.post("/api/vote/resend-otp")
+def api_vote_resend_otp(request: Request):
+    if db.get_election_phase() != "voting":
+        return JSONResponse({"ok": False, "error": "Voting is not open right now."}, status_code=403)
+    voter_id = _face_verified_voter(request)
+    if not voter_id:
+        return JSONResponse({"ok": False, "error": "Face check expired. Please verify your face again."}, status_code=401)
+    voter = db.get_voter(voter_id)
+    kind, value = _voter_contact(voter) if voter else (None, None)
+    if not kind:
+        return JSONResponse({"ok": False, "error": "No contact on file. See an election officer."}, status_code=409)
+    ok, error, dev_code = otp_service.issue_otp(subject=voter_id, purpose="vote", kind=kind, contact=value)
+    if not ok:
+        return JSONResponse({"ok": False, "error": error}, status_code=429)
+    body = {"ok": True, "masked": otp_service.mask_contact(kind, value)}
+    if dev_code:
+        body["dev_otp"] = dev_code
+    return body
+
+@app.post("/api/vote/verify-otp")
+def api_vote_verify_otp(payload: OtpCodeIn, request: Request):
+    """Step 2 of 2: OTP. Only now is the single-use ballot session opened."""
+    if db.get_election_phase() != "voting":
+        return JSONResponse({"ok": False, "error": "Voting is not open right now."}, status_code=403)
+    voter_id = _face_verified_voter(request)
+    if not voter_id:
+        return JSONResponse({"ok": False, "error": "Face check expired. Please verify your face again."}, status_code=401)
+
+    ip = _client_ip(request)
+    voter = db.get_voter(voter_id)
+    if not voter:
+        return JSONResponse({"ok": False, "error": "Voter not found."}, status_code=404)
+    if db.is_locked(voter):
+        return JSONResponse({"ok": False, "error": "Too many failed attempts. Try again later."}, status_code=423)
+    if voter["has_voted"]:
+        return _already_voted_response(voter)
+
+    ok, error = otp_service.verify_otp(voter_id, "vote", payload.code)
+    if not ok:
+        db.record_failed_attempt(voter_id)
+        db.log_event(voter_id, "otp_fail", detail=error, ip_address=ip)
+        return JSONResponse({"ok": False, "error": error}, status_code=400)
+
+    db.reset_failed_attempts(voter_id)
+    db.log_event(voter_id, "otp_success", ip_address=ip)
+    request.session.pop("face_verified", None)
     request.session["authenticated_voter_id"] = voter_id
     request.session["auth_expires"] = time.time() + AUTH_WINDOW_SECONDS
-    voter_constituency = voter.get("constituency", "")
-    return {"ok": True, "candidates": db.list_candidates(constituency=voter_constituency), "constituency": voter_constituency}
+    return {"ok": True}
 
 def _current_authenticated_voter(request: Request) -> Optional[str]:
     voter_id = request.session.get("authenticated_voter_id")
@@ -274,24 +459,29 @@ def api_cast_vote(payload: CastVoteIn, request: Request):
         return JSONResponse({"ok": False, "error": "Session expired. Please re-authenticate."}, status_code=401)
 
     voter = db.get_voter(voter_id)
-    if voter and voter["has_voted"]:
-        voted_at = voter.get("voted_at")
-        when = voted_at.strftime("%d %b %Y at %H:%M UTC") if voted_at else "an earlier session"
-        return JSONResponse(
-            {"ok": False, "error": f"Your vote was cast on {when}. Each voter may vote only once."},
-            status_code=403,
-        )
     if not voter:
         return JSONResponse({"ok": False, "error": "This Voter ID has already cast a ballot."}, status_code=403)
+    if voter["has_voted"]:
+        return _already_voted_response(voter)
 
-    candidate_ids = {c["id"] for c in db.list_candidates()}
+    # Only candidates of the voter's OWN constituency are valid (the old check
+    # accepted any candidate id, so a crafted request could vote across constituencies).
+    candidate_ids = {c["id"] for c in db.list_candidates(constituency=voter.get("constituency", ""))}
     if payload.candidate_id not in candidate_ids:
         return JSONResponse({"ok": False, "error": "Invalid candidate."}, status_code=400)
 
-    # Ballot is stored with NO reference to voter_id -- this is the anonymity boundary.
-    db.cast_ballot(payload.candidate_id)
-    db.mark_voted(voter_id)
-    db.log_event(voter_id, "vote_cast", ip_address=_client_ip(request)) 
+    # Claim the vote atomically FIRST so a double-click / second tab can't cast twice.
+    if not db.mark_voted(voter_id):
+        return JSONResponse(
+            {"ok": False, "error": "This Voter ID has already cast a ballot."}, status_code=403
+        )
+    try:
+        # Ballot is stored with NO reference to voter_id -- this is the anonymity boundary.
+        db.cast_ballot(payload.candidate_id)
+    except Exception:
+        db.unmark_voted(voter_id)
+        raise
+    db.log_event(voter_id, "vote_cast", ip_address=_client_ip(request))
 
     request.session.pop("authenticated_voter_id", None)
     request.session.pop("auth_expires", None)
