@@ -1,17 +1,12 @@
 """
-One-time passwords for SecureVote.
-  purpose="register" -- proves the voter owns the email / mobile they typed.
-  purpose="vote"     -- after the face check, proves the person holding the
-                        phone/mailbox on file is the one voting.
+One-time passwords for SecureVote (email OTP; mobile is disabled unless SECUREVOTE_ALLOW_MOBILE=true).
+
+  purpose="register" -- proves the voter owns the email they typed.
+  purpose="vote"     -- after the face check passes, proves the person holding
+                        the mailbox on file is the one voting.
+
 Only a keyed hash of the code is stored. Codes expire, are single-use, have
 limited guesses and a resend cooldown.
-
-.env:
-  Email : SECUREVOTE_SMTP_HOST, SECUREVOTE_SMTP_PORT (587), SECUREVOTE_SMTP_USER,
-          SECUREVOTE_SMTP_PASSWORD, SECUREVOTE_SMTP_FROM
-  SMS   : SECUREVOTE_TWILIO_SID, SECUREVOTE_TWILIO_TOKEN, SECUREVOTE_TWILIO_FROM
-  Dev   : SECUREVOTE_OTP_DEV_MODE=true prints the OTP to the console and returns
-          it in the API response. NEVER enable in production.
 """
 import base64
 import contextlib
@@ -53,20 +48,19 @@ def _secret():
 # ---------------- Contact helpers ----------------
 
 def normalize_contact(raw):
-    """
-    Accepts an email OR an Indian mobile number. Returns (kind, value, error).
-      email  -> lower-cased
-      mobile -> +91XXXXXXXXXX
-    """
+    """Returns (kind, value, error). Email only unless SECUREVOTE_ALLOW_MOBILE=true."""
     raw = (raw or "").strip()
     if not raw:
-        return None, None, "Enter an email address or a mobile number."
+        return None, None, "Enter your email address."
 
     if "@" in raw:
         email = raw.lower()
         if not _EMAIL_RE.match(email) or len(email) > 255:
             return None, None, "That email address doesn't look valid."
         return "email", email, None
+
+    if os.environ.get("SECUREVOTE_ALLOW_MOBILE", "false").lower() != "true":
+        return None, None, "Enter a valid email address. Mobile OTP is not available yet."
 
     digits = re.sub(r"[\s\-()]", "", raw)
     if digits.startswith("+"):
@@ -175,7 +169,36 @@ def _mark_id_used(otp_id):
 
 # ---------------- Delivery ----------------
 
+def _send_email_brevo(to_addr, code):
+    """Email over HTTPS (port 443) via Brevo's API -- works on hosts that block SMTP ports (e.g. Render free)."""
+    import json
+    api_key = os.environ["SECUREVOTE_BREVO_API_KEY"]
+    sender = os.environ.get("SECUREVOTE_EMAIL_FROM")
+    if not sender:
+        raise RuntimeError("SECUREVOTE_EMAIL_FROM is not set (must be a sender verified in Brevo).")
+    payload = json.dumps(
+        {
+            "sender": {"name": "SecureVote", "email": sender},
+            "to": [{"email": to_addr}],
+            "subject": "Your SecureVote verification code",
+            "textContent": (
+                f"Your SecureVote verification code is {code}.\n"
+                f"It expires in {OTP_TTL_SECONDS // 60} minutes. Do not share it with anyone."
+            ),
+        }
+    ).encode()
+    req = urllib.request.Request("https://api.brevo.com/v3/smtp/email", data=payload, method="POST")
+    req.add_header("api-key", api_key)
+    req.add_header("Content-Type", "application/json")
+    req.add_header("accept", "application/json")
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        if resp.status >= 300:
+            raise RuntimeError(f"Brevo returned HTTP {resp.status}")
+
+
 def _send_email(to_addr, code):
+    if os.environ.get("SECUREVOTE_BREVO_API_KEY"):
+        return _send_email_brevo(to_addr, code)
     host = os.environ.get("SECUREVOTE_SMTP_HOST")
     if not host:
         raise RuntimeError("Email OTP is not configured on this server.")
@@ -261,7 +284,13 @@ def issue_otp(subject, purpose, kind, contact):
         _deliver(kind, contact, code)
     except Exception as exc:
         _mark_used(subject, purpose)
-        print(f"[SecureVote] OTP delivery failed ({kind}): {exc}")
+        detail = ""
+        if hasattr(exc, "read"):
+            try:
+                detail = " | " + exc.read().decode()[:300]
+            except Exception:
+                pass
+        print(f"[SecureVote] OTP delivery failed ({kind}): {exc}{detail}")
         return False, "Could not send the code right now. Please try again shortly.", None
     return True, None, (code if _dev_mode() else None)
 

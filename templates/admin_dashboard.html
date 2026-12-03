@@ -147,7 +147,7 @@
         <td class="mono">{{ e.created_at.strftime('%Y-%m-%d %H:%M:%S') }}</td>
         <td class="mono">{{ e.voter_id or '&mdash;' }}</td>
         <td>
-          {% if e.event_type in ['auth_success', 'vote_cast', 'register'] %}
+          {% if e.event_type in ['auth_success', 'vote_cast', 'register', 'otp_success'] %}
           <span class="badge success">{{ e.event_type }}</span>
           {% else %}
           <span class="badge fail">{{ e.event_type }}</span>
