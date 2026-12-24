@@ -1,15 +1,15 @@
 # SecureVote
 
-A face-authenticated electronic voting system, built as a UP Vidhan Sabha (Uttar Pradesh Legislative Assembly) election demo. Voters verify their identity with their face **and** a one-time code sent to their email before casting a ballot. The vote itself is stored in a way that can't be traced back to the voter who cast it, and election officers control the voting lifecycle (registration → voting → results) through an admin dashboard.
+A face-authenticated electronic voting system, built as a UP Vidhan Sabha (Uttar Pradesh Legislative Assembly) election demo. Voters verify their identity with their face **and** a one-time code sent to their email before casting a ballot. Ballots are stored without a voter ID (see [Limitations](#limitations) for what this does and does not protect), and election officers control the voting lifecycle (registration → voting → results) through an admin dashboard.
 
 ## What it helps with
 
 - Replacing manual ID checks at small-scale elections (student body, club, society, or demo-scale elections) with face-based verification
 - Confirming that the person voting is the real, registered person: a live face check plus an email OTP at the booth
-- Preventing one person from voting twice, both directly (same Voter ID can't vote twice) and indirectly (same face can't register under two different Voter IDs)
+- Preventing one person from voting twice: the same Voter ID can't vote twice, and a duplicate-face check blocks most second registrations (the twin option relaxes it)
 - Handling identical twins explicitly instead of silently failing on them
 - Working in poor lighting (dim rooms, backlight) instead of rejecting every voter
-- Keeping vote choices anonymous even from whoever administers the system
+- Storing ballots separately from voter records
 - Giving election officers explicit control over the election lifecycle, so registration and voting don't stay open indefinitely or overlap
 - Giving the public (not just admins) visibility into turnout and results once declared
 
@@ -41,14 +41,14 @@ Registration and voting are mutually exclusive by design: once voting opens, the
 **Voting** *(only during the "Voting open" phase)*
 1. **Step 1, face + liveness.** The voter enters their Voter ID and looks at the camera. The browser captures a burst of ~16 frames over roughly 2 seconds. Eye landmarks are extracted from each frame and the Eye Aspect Ratio (EAR) is tracked, looking for a real blink. The live face is then matched 1-to-1 against the stored encoding for that Voter ID. Voters flagged `has_twin` are matched with a stricter tolerance.
 2. **Step 2, email OTP.** After the face passes, a 6-digit code is sent to the voter's registered email. The voter must enter it (5-minute expiry, 5 wrong attempts allowed, resend after 30 seconds).
-3. Only after both steps pass is a short-lived, single-use server-side session opened and the ballot for the voter's own constituency shown.
+3. Only after both steps pass is the ballot for the voter's own constituency shown. Access is held in a signed session cookie that expires after 2 minutes.
 4. A voter who has already voted gets a specific message ("Your vote was cast on [date] at [time] UTC") using a `voted_at` timestamp that never touches the anonymous ballot record.
 
 **Casting a vote**
 1. The voter selects a candidate (restricted to their own constituency) and submits.
 2. The voter is atomically marked as voted (`UPDATE ... WHERE has_voted = 0`), so two simultaneous requests can't both succeed. If writing the ballot fails afterwards, the mark is rolled back.
-3. The vote is written to a `ballots` table that has no voter-identifying column at all. There is no query that joins a cast vote back to a voter.
-4. The session is invalidated (single use).
+3. The vote is written to a `ballots` table that has no voter-identifying column at all. No column links the two, although timestamps can be matched (see [Limitations](#limitations)).
+4. The session is cleared, and a voter marked as voted cannot vote again.
 
 **Public results & turnout**
 - `/results` is public. While the phase is "Registration open" or "Voting open" it shows a "not yet declared" notice; once the admin declares results, it shows the party-wise tally as a bar chart.
@@ -84,7 +84,7 @@ No face model was trained for this project. It uses the pre-trained dlib models.
 | Constant | Value | Used for |
 |---|---|---|
 | `HARD_DUPLICATE_TOLERANCE` | 0.38 | Distance at or below this is always a duplicate, even if a twin is declared |
-| `DUPLICATE_TOLERANCE` | 0.6 | Registration: distance below this is treated as a possible duplicate or twin |
+| `DUPLICATE_TOLERANCE` | 0.6 | Registration: distance at or below this is treated as a possible duplicate or twin |
 | `MATCH_TOLERANCE` | 0.5 | Normal booth login (1-to-1) |
 | `TWIN_MATCH_TOLERANCE` | 0.45 | Stricter booth login for voters flagged `has_twin` |
 
@@ -119,7 +119,7 @@ Face matching, encryption, PDF generation and token signing all run on the host 
 ## Project structure
 
 ```
-Secure-vote/
+Secure-Vote/
 ├── app.py                FastAPI routes (voter-facing + admin + OTP)
 ├── database.py           MySQL access layer, schema migrations on startup
 ├── face_engine.py        Quality checks, low-light handling, encoding, matching, duplicates, liveness
@@ -131,6 +131,7 @@ Secure-vote/
 ├── requirements.txt      Python dependencies
 ├── test_connection.py    Standalone MySQL connectivity check
 ├── LICENSE               MIT
+├── aiven-ca.pem          CA certificate for the hosted MySQL connection
 ├── templates/            Jinja2 HTML pages
 │   ├── base.html
 │   ├── index.html          Landing page + public turnout stats
@@ -164,18 +165,25 @@ Secure-vote/
 ## Security design notes
 
 - **Encrypted encodings, not photos.** Only a 128-d vector is stored, encrypted with Fernet. Raw photos are not persisted unless `SECUREVOTE_STORE_PHOTOS` is turned on (used for the admin duplicate review screen).
-- **Vote secrecy is structural.** No column or table links a cast ballot to a voter ID.
+- **Ballots carry no voter ID.** This is not full vote secrecy: see [Limitations](#limitations).
 - **Two factors at the booth.** Face + liveness, then an emailed one-time code. Both must pass before a ballot session opens.
-- **OTP hardening.** OTPs are stored only as a keyed hash, expire in 5 minutes, allow 5 wrong attempts, have a 30-second resend cooldown, and are capped at 5 sends per hour per contact.
+- **OTP hardening.** OTPs are stored only as a keyed hash, expire in 5 minutes, allow 5 wrong attempts, have a 30-second resend cooldown, and are capped at 5 sends per hour per email (registration) or per voter (booth).
 - **Email ownership is proven at registration.** The registration form cannot be submitted with an email that was not verified in the same session.
 - **Atomic double-vote protection.** A voter is claimed with a single conditional UPDATE, so parallel requests can't both vote.
 - **Constituency isolation.** A voter can only see and vote for candidates in their own constituency, checked server-side.
 - **Phase enforcement is server-side.** Every phase restriction is checked on the API endpoints, not only hidden in the UI.
 - **Safe input handling.** Bad base64 image data returns a 400, and the registration success screen is built with DOM text nodes (no `innerHTML` with user input).
-- **Liveness via blink (EAR).** Effective against printed photos and screens. Not effective against a pre-recorded video of the real person blinking.
+- **Liveness via blink (EAR).** Intended to reject still photos; it has not been tested systematically. A video of the real person blinking will pass.
 
 ## Limitations
 
+- **Votes can be linked to voters by time.** `voters.voted_at`, `ballots.cast_at` and the `vote_cast` audit entry are written almost simultaneously. Anyone with database access can match them.
+- **The twin option can be misused.** Ticking it allows a second registration when the face distance is between 0.38 and 0.6.
+- **Lockout counter is not cleared when the lock expires.** After a lockout, one more failed attempt locks the voter again until an admin unlocks or an OTP succeeds.
+- **Insecure fallbacks.** If secrets or the admin password are not set, the app uses default values that are visible in the code. Always set them.
+- **No rate limit on admin login.**
+- **Constituencies on the registration form are hardcoded** to the four seeded ones. Adding a candidate in a new constituency does not add it to the form.
+- **No automated tests.**
 - **Identical twins** can't be reliably separated by face alone. The twin question, stricter login tolerance, and admin review reduce the risk but don't remove it.
 - **Voter ID is only format-checked.** It isn't verified against an official electoral roll, so anyone can register with any well-formed ID.
 - **Email proves ownership, not identity.** It shows the email belongs to the person, not that they are the registered citizen.
@@ -197,15 +205,35 @@ Verify Voter ID against an official roll, add depth or challenge-response anti-s
 Requires Python 3.11.9 and a running MySQL server.
 
 ```bash
-git clone https://github.com/Chirag0071/Secure-vote.git
-cd Secure-vote
+git clone https://github.com/Chirag0071/Secure-Vote.git
+cd Secure-Vote
 python -m venv venv
 source venv/bin/activate        # Windows: venv\Scripts\activate
 pip install -r requirements.txt
-cp .env.example .env             # fill in real DB/admin credentials
+# create a .env file (see below) before the next step
 python test_connection.py        # verify MySQL connectivity
 uvicorn app:app --reload
 ```
+
+Example `.env` for local development:
+
+```
+SECUREVOTE_DB_HOST=localhost
+SECUREVOTE_DB_PORT=3306
+SECUREVOTE_DB_USER=root
+SECUREVOTE_DB_PASSWORD=your_mysql_password
+SECUREVOTE_DB_NAME=securevote
+SECUREVOTE_ADMIN_USERNAME=admin
+SECUREVOTE_ADMIN_PASSWORD=choose_a_strong_password
+SECUREVOTE_JWT_SECRET=long_random_string_1
+SECUREVOTE_SESSION_SECRET=long_random_string_2
+SECUREVOTE_OTP_SECRET=long_random_string_3
+SECUREVOTE_FERNET_KEY=your_fernet_key
+SECUREVOTE_OTP_DEV_MODE=true
+SECUREVOTE_HTTPS_ONLY=false
+```
+
+Generate the Fernet key with `python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"`. Never commit `.env`.
 
 Tables, columns (including `has_twin`, `contact_verified` and the `otp_codes` table), and the admin account are created and migrated automatically on startup. The election phase defaults to **"Registration open"** on a fresh database.
 
@@ -241,7 +269,7 @@ Deployed on [Render](https://render.com) (app hosting) with [Aiven](https://aive
    - **Start command:** `uvicorn app:app --host 0.0.0.0 --port $PORT`
 4. Set the environment variables listed above on Render. Make sure `SECUREVOTE_OTP_DEV_MODE` is `false`.
 5. Render's free plan blocks SMTP ports, which is why OTP emails go through Brevo's HTTPS API.
-6. `requirements.txt` is UTF-16 encoded. Keep it that way if editing manually, or Render's pip install may fail to parse it.
+6. `requirements.txt` is saved as UTF-16. If a tool or host has trouble reading it, re-save it as UTF-8.
 7. If OTP emails don't arrive, check the Render logs for the line starting `OTP delivery failed (email)`.
 
 ## License
