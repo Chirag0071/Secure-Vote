@@ -7,7 +7,7 @@ import pymysql
 HOST = os.environ.get("SECUREVOTE_DB_HOST", "localhost")
 PORT = int(os.environ.get("SECUREVOTE_DB_PORT", "3306"))
 USER = os.environ.get("SECUREVOTE_DB_USER", "root")
-PASSWORD = os.environ.get("SECUREVOTE_DB_PASSWORD", "Vikram@711")
+PASSWORD = os.environ.get("SECUREVOTE_DB_PASSWORD", "")
 DB_NAME = os.environ.get("SECUREVOTE_DB_NAME", "securevote")
 
 print(f"Connecting to MySQL at {HOST}:{PORT} as '{USER}'...")
